@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Zombies and Unicorns</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Serif:ital,wght@0,400;1,400&family=IBM+Plex+Mono:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="ui/theme.css">
+<!--
+  The player app. For now it is driven by dev/local.js, so the whole game runs in this one
+  tab with bot opponents and no backend. When net.js arrives, only the wiring at the bottom
+  of this file changes: the screens take a plain view object and know nothing else.
+-->
+</head>
+<body>
+
+<header class="masthead" id="masthead" hidden></header>
+
+<div id="stage">
+  <div class="panel" id="board" hidden>
+    <main class="main" id="screen"></main>
+    <aside class="side" id="side"></aside>
+  </div>
+  <div id="full"></div>
+</div>
+
+<script type="module">
+import { parseCSV, buildScenario } from "./core/scenario.js";
+import * as R from "./core/rules.js";
+import * as S from "./core/state.js";
+import { Local, POLICIES } from "./dev/local.js";
+import * as Deals from "./ui/deals.js";
+import * as Sidebar from "./ui/sidebar.js";
+import * as Reveal from "./ui/reveal.js";
+import * as Portfolio from "./ui/portfolio.js";
+import * as Liquidation from "./ui/liquidation.js";
+import * as Endgame from "./ui/endgame.js";
+import * as Welcome from "./ui/welcome.js";
+import { esc, money } from "./ui/format.js";
+import { TEXT } from "./core/config.js";
+
+const $ = id => document.getElementById(id);
+
+/* ---------- painting a screen ----------
+ * A straight cut. This used to cross-dissolve by cloning the stage into an overlay and
+ * fading the clone out over the new screen. A clone is live DOM, not a photograph: it keeps
+ * inheriting from the page while the page changes underneath it, and every version of it
+ * flashed for a frame somewhere. The one transition that has to feel like a transition —
+ * the winner card into the podium — is handled by endHandoff(), which pins the real node
+ * rather than a copy of it.
+ *
+ * `surface` is still tracked: handoff() uses it to tell whether another screen has claimed
+ * #full while its veil was lifting.
+ */
+let surface = null;
+
+function paint(key, render) {
+  surface = key;
+  render();
+}
+const expanded = new Set();     // "<id>:company" and "<id>:round"
+const filters = new Set();      // every filter narrows; they combine with AND
+let sort = "decision";
+let showReveal = false;         // the one screen shown after a year resolves
+let showPortfolio = false;      // the eleven-column panel, over the deal book
+let showingTeam = null;         // whose portfolio an analyst is looking at
+let stage = "title";            // title -> briefing -> playing, plus "help" and "spinner"
+let stopSpinner = null;
+/* ---------- which game this is ----------
+ * ?local=1 runs the whole game in this tab against the full CSV: the harness every screen
+ * was built and reviewed against, and still the fastest way to inspect one. Without it the
+ * page is the real player app, which holds no scenario at all and waits for a host.
+ *
+ * One file, two backends, because they must not drift. `Local` and `PlayerNet` expose the
+ * same surface (see the note in dev/local.js), so nothing below this line knows which it
+ * has — except the two places that must, and both say so.
+ */
+const LOCAL = new URLSearchParams(location.search).has("local");
+let press = new Set();
+let g = null;                   // Local or PlayerNet
+let joinError = null;
+let joinMode = "join";          // join | resume | analyst
+let myCode = null;              // this team's resume code, shown once after joining
+
+if (LOCAL) {
+  const scenario = buildScenario(parseCSV(
+    await (await fetch("../data/scenario_v6.csv", { cache: "no-store" })).text()));
+  g = new Local(scenario, {
+    you: "Your fund",
+    bots: [
+      { name: "Ardent Partners", policy: "lead" },
+      { name: "Brightmoor", policy: "random", seed: 3 },
+      { name: "Cassini Ventures", policy: "random", seed: 7 },
+      { name: "Dunbar Capital", policy: "spray" },
+      { name: "Ellis & Vane", policy: "random", seed: 12 },
+    ],
+  });
+  g.ideal = parseCSV(await (await fetch("../data/ideal_portfolio.csv", { cache: "no-store" })).text());
+  press = await findPress();
+  window.game = g;              // the console hook belongs to the harness, not to a student
+  window.redraw = () => draw();
+}
+
+/** This team's fund name, whichever backend is running. The harness calls its team "you";
+ *  the real game gives each team a generated id, so `teams.you` does not exist there. */
+function myName() {
+  if (g.analyst) return TEXT.analyst.label;
+  const id = LOCAL ? "you" : g.teamId;
+  return g.state?.teams?.[id]?.name || "";
+}
+
+/* ---------- what the board hands to a card ---------- */
+function offers() {
+  // the networked player draws as soon as it has meta, which can be a moment before the
+  // feed lands. No scenario yet simply means no cards yet.
+  if (!g.scenario) return [];
+  const year = g.year, fund = g.fund;
+  return g.scenario.rowsFor(year)
+    .filter(({ v }) => v.entryYear <= year)
+    .filter(({ v }) => { const gy = gone(v); return gy === null || year <= gy; })
+    .map(({ id, v, y }) => {
+      const o = g.offer({ id, venture: v, year: y, size: y.size, post: y.post,
+                          investing: g.scenario.investYears.includes(year) });
+      return {
+        ...o,
+        isNew: v.entryYear === year,
+        hasDeal: !!(y.roundOffered && y.post != null && y.size != null),
+        actionable: o.rungs.length > 0,
+        event: y.event || "",
+        dead: /out of business|bankrupt/i.test(y.event || ""),
+        lastRound: lastRoundBefore(v, year - 1),
+        prevEmployees: (() => { const py = v.years.get(year - 1); return py ? (py.employees ?? py.employeesFilled) : null; })(),
+        value: R.stakeValue(fund, v, year),
+      };
+    });
+}
+
+/** The year a venture leaves the board, or null while it is still on it. */
+function gone(v) {
+  for (const y of [...v.years.keys()].sort((a, b) => a - b)) if (v.years.get(y).event) return y;
+  return null;
+}
+
+/** The most recent priced round at or before `year`. */
+function lastRoundBefore(v, year) {
+  let out = null;
+  for (const y of [...v.years.keys()].sort((a, b) => a - b)) {
+    if (y > year) break;
+    const vy = v.years.get(y);
+    if (vy.roundOffered && vy.size != null) out = { year: y, size: vy.size, post: vy.post };
+  }
+  return out;
+}
+
+/* ---------- filters and sorts ---------- */
+const MATCH = {
+  live: o => o.hasDeal && !o.event,
+  new:  o => o.isNew,
+  mine: o => o.held,
+  sd:   o => o.venture.sd,
+};
+const byName = (a, b) => a.venture.name < b.venture.name ? -1 : a.venture.name > b.venture.name ? 1 : 0;
+const mark = o => { const m = o.venture.lastMark; return m && m.year <= g.year ? m.post : (o.post || 0); };
+const SORT = {
+  // by 2021 there are 58 on the board and only a handful ask anything of you
+  decision:  (a, b) => (b.actionable - a.actionable) || (b.held - a.held) || (b.hasDeal - a.hasDeal) || byName(a, b),
+  name:      byName,
+  valuation: (a, b) => (mark(b) - mark(a)) || byName(a, b),
+  round:     (a, b) => ((b.size || 0) - (a.size || 0)) || byName(a, b),
+};
+
+/* ---------- draw ---------- */
+function draw() {
+  if (stage === "title") return paint("title", () => title(null));
+  if (stage === "briefing") {
+    // no board() here: showing the white deal book for a frame before the spinner puts the
+    // night back is a flash, and the two screens are meant to be continuous
+    // In the harness the team clicks through. In the real game there is nothing to click:
+    // the briefing is what a team reads while the instructor talks, and it stays up until
+    // the host opens the year. Then the transition runs by itself — verbs, then the year.
+    return paint("briefing", () => full(m => Welcome.renderBriefing(m, {
+      teamCode: myCode,
+      onGo: LOCAL ? (() => spin({ then: () => {} })) : null,
+    })));
+  }
+  if (stage === "help") {
+    return paint("help", () => full(m =>
+      Welcome.renderBriefing(m, { label: "Back to the deal book", onGo: toPlaying })));
+  }
+  if (stage === "spinner") return;
+
+  board();
+  // the fund's name sits with the year: on a shared screen it is how a team knows the board
+  // in front of them is theirs
+  const whose = myName();
+  $("masthead").innerHTML =
+    `Zombies <span class="amp">and</span> Unicorns` +
+    `<span class="bar">|</span><span class="what">${esc(TEXT.masthead)}</span>` +
+    `<span class="year">${g.year}</span>` +
+    (whose ? `<span class="bar">|</span><span class="whose">${esc(whose)}</span>` : "") +
+    // the host's laptop has gone, or this tab is pointed at a game that has been restarted
+    (g.hostOnline === false ? `<span class="offline">${esc(TEXT.hostGone)}</span>` : "") +
+    `<button class="help" id="help">${esc(TEXT.help)}</button>`;
+  $("help").onclick = () => { stage = "help"; draw(); };
+
+  Sidebar.render($("side"), sidebarView());
+
+  // the fund is wound up: the screens of the end sequence, host-advanced. The last one goes
+  // back to the night ground and the title screen's shape, so the game closes where it opened.
+  if (g.phase === S.PHASE.END && g.screen === "thanks") {
+    return paint("end:thanks", () => full(m => Welcome.renderThanks(m, {
+      analyst: !!g.analyst,
+      onDownload: () => downloadFund(),
+    })));
+  }
+  if (g.phase === S.PHASE.END) return paint("end:" + g.screen, () => {
+    $("masthead").innerHTML =
+      `Zombies <span class="amp">and</span> Unicorns` +
+      `<span class="bar">|</span><span class="what">${esc(myName())}</span>`;
+    $("masthead").hidden = false;
+    $("board").hidden = true;
+    document.body.classList.remove("night");
+    $("full").innerHTML = "";
+    const l = g.liquidation() || { carrying: {}, realised: {}, staleness: {}, paper: 0, cash: 0, gap: 0 };
+    const held = new Set(Object.keys(g.fund.invested));
+    Endgame.render($("full"), {
+      screen: g.screen,
+      liquidation: l,
+      score: g.score(),
+      analyst: !!g.analyst,
+      finalPortfolios: g.finalPortfolios(),
+      ranking: g.ventureRanking(),
+      top5: g.topFive(),
+      podium: g.podium(),
+      ideal: g.ideal,
+      idealScore: g.idealScore,
+      held,
+      nameOf: cid => g.nameOf(cid),
+      reasonFor: cid => g.reasonFor(cid),
+      pressFor,
+      isLast: !LOCAL || g.screen === S.END_SEQUENCE[S.END_SEQUENCE.length - 1],
+      onNext: LOCAL ? (() => advanceEnd()) : null,
+      onDownload: () => downloadFund(),
+    });
+  });
+
+  // the last year is over: nothing is sold until the host advances past this screen
+  if (g.phase === S.PHASE.WARNING) return paint("warning", () => {
+    Sidebar.render($("side"), sidebarView());
+    board();
+    Liquidation.render($("screen"), {
+      analyst: !!g.analyst,
+      rows: g.pending(),
+      // the host sells; the player reads the warning and waits for the year to change
+      onContinue: LOCAL ? (() => spin({ liquidating: true, card: false, then: () => g.advance() }))
+                        : null,
+    });
+  });
+
+  if (showPortfolio) return paint("panel", () => {
+    board();
+    Sidebar.render($("side"), sidebarView());
+    Portfolio.render($("screen"), {
+      panel: g.panel(),
+      fund: g.score(),
+      positions: Object.keys(g.fund.own).length,
+      onClose: () => { showPortfolio = false; draw(); },
+    });
+  });
+
+  if (showReveal) return paint("reveal:" + g.year, () => {
+    board();
+    Sidebar.render($("side"), sidebarView());
+    Reveal.render($("screen"), {
+      year: g.year,
+      rows: g.reveal(),
+      // The reveal stays up until the host advances. A team reads what it got, and the year
+      // changing is what takes the screen away — see the phase watcher in enter().
+      onContinue: LOCAL ? (() => {
+        showReveal = false;
+        const last = g.phase === S.PHASE.REVEAL && g.year === g.scenario.playYears[g.scenario.playYears.length - 1];
+        spin({ liquidating: last, card: last === false ? undefined : false,
+               then: () => g.advance() });
+      }) : null,
+    });
+  });
+
+  const all = g.phase === S.PHASE.OPEN ? offers() : [];
+  const counts = {};
+  for (const k of Object.keys(MATCH)) counts[k] = all.filter(MATCH[k]).length;
+  const shown = all.filter(o => [...filters].every(k => MATCH[k](o))).sort(SORT[sort]);
+
+  paint("board:" + g.year, () => {
+  board();
+  Sidebar.render($("side"), sidebarView());
+  Deals.render($("screen"), {
+    notice: g.notice,
+    offers: shown,
+    total: all.length,
+    counts, filters, sort, expanded,
+    onToggle: k => { expanded.has(k) ? expanded.delete(k) : expanded.add(k); draw(); },
+    onCommit: (id, amount) => { g.commit(id, amount); draw(); },
+    onFilter: k => { filters.has(k) ? filters.delete(k) : filters.add(k); draw(); },
+    onSort: k => { sort = k; draw(); },
+  });
+  });
+}
+
+function sidebarView() {
+  // From the end-of-life screen onward the leaderboard comes down: it is a ranking, and the
+  // podium is next. The portfolios stay — holdings are not a ranking, they are the material
+  // for the discussion, and the screen promises "the last look at portfolios".
+  const overtaken = g.phase === S.PHASE.WARNING || g.phase === S.PHASE.END;
+  return {
+    analyst: !!g.analyst,
+    fund: g.score(),
+    positions: Object.keys(g.fund.own).length,
+    committed: Object.values(g.commitments).reduce((a, x) => a + x, 0),
+    holdings: g.portfolio(),
+    board: g.leaderboard(),
+    hideBoard: overtaken,
+    others: g.portfolios(),
+    showing: showingTeam,
+    onShow: id => { showingTeam = id; draw(); },
+    onOpenPanel: () => { showPortfolio = true; draw(); },
+  };
+}
+
+/** The team's own fund, as a panel: one row per company-year (NOTES §6 D12). */
+function downloadFund() {
+  const rows = g.exportRows();
+  if (!rows.length) return;
+  const head = Object.keys(rows[0]);
+  const csv = [head.join(",")].concat(rows.map(r => head.map(k => {
+    const v = String(r[k] ?? "");
+    return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  }).join(","))).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = (myName() || "fund").toLowerCase().replace(/[^a-z0-9]+/g, "-") + ".csv";
+  a.click();
+}
+
+/* The clock belongs to the host. In the harness there is no host, so ] stands in for one;
+   in the real game this listener does not exist, and a player pressing ] does nothing. */
+if (LOCAL) {
+  window.addEventListener("keydown", e => {
+    if (e.key !== "]" || stage !== "playing") return;
+    if (g.phase === S.PHASE.END) { advanceEnd(); return; }
+    if (g.phase === S.PHASE.OPEN) { g.resolve(); showReveal = true; draw(); return; }
+    g.advance(); draw();
+  });
+}
+
+/** Which of the five revealed ventures have a press image on disk. */
+async function findPress() {
+  const found = new Set();
+  const names = ["openharbor", "tessis", "millbrook", "clearspan", "voltent", "junoelo",
+                 "cinderbench", "feijoa", "northgate", "nimbwave"];
+  await Promise.all(names.flatMap(n => ["jpg", "jpeg", "png", "webp"].map(async ext => {
+    try {
+      const r = await fetch(`../press/${n}.${ext}`, { method: "HEAD" });
+      if (r.ok) found.add(`${n}.${ext}`);
+    } catch { /* no image, no matter */ }
+  })));
+  return found;
+}
+
+const pressFor = name => {
+  const k = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+  for (const ext of ["jpg", "jpeg", "png", "webp"]) {
+    if (press.has(`${k}.${ext}`)) return `../press/${k}.${ext}`;
+  }
+  return null;
+};
+
+/* ---------- the screens that take the whole window ---------- */
+/* `was` carries back what the player had typed, so an error does not wipe the form. */
+/* `was` carries back what the player had typed, so an error does not wipe the form. */
+function title(error, was = {}) {
+  return full(m => Welcome.renderTitle(m, {
+    error, code: was.code, name: was.name, mode: joinMode,
+    onMode: mode => { joinMode = mode; draw(); },
+    onJoin: (code, name, teamCode, as) => enter(code, name, teamCode, as).catch(e => {
+      joinError = e.message;
+      paint("title:err", () => title(e.message, { code, name }));
+    }),
+  }));
+}
+
+/**
+ * The one place the two backends genuinely differ, and it says so.
+ *
+ * In the harness there is no host, so the code is a fixed string and joining is renaming a
+ * fund that already exists. In the real game the code selects a room on the far side of the
+ * network, and the fund does not exist until the host has been told about it.
+ */
+const LOCAL_ROOM = "2718";
+
+async function enter(code, name, teamCode, as = "join") {
+  // Say what is actually missing. An empty or half-typed code used to reach the network and
+  // come back "that code is not open", which is true and unhelpful: the room is fine, the
+  // form is not. Everything the form can judge for itself is judged here, before any call.
+  if (!/^\d{4}$/.test(code)) throw new Error(TEXT.welcome.needCode);
+  if (as !== "analyst" && !name) throw new Error(TEXT.welcome.noName);
+  if (as === "resume" && !teamCode) throw new Error(TEXT.welcome.needTeamCode);
+
+  if (LOCAL) {
+    if (code !== LOCAL_ROOM) throw new Error(TEXT.welcome.badCode);
+    g.rename(name);
+    return toBriefing();
+  }
+
+  const { PlayerNet } = await import("./core/net.js");
+  if (as === "analyst") {
+    g = await PlayerNet.analyst(code);
+  } else if (as === "resume") {
+    g = await PlayerNet.resume(code, name, teamCode);
+  } else {
+    const joined = await PlayerNet.join(code, name);
+    g = joined.net;
+    myCode = joined.code;
+  }
+  // every change the host makes lands here: a year opening, a resolve, the end sequence
+  // The host drives the clock, so the player's screens follow the phase rather than a click.
+  // A resolve puts the reveal up; opening the next year takes it down again.
+  let lastPhase = null, lastYear = null;
+  // If the host stops, nothing arrives at all, so noticing needs a clock of its own — but it
+  // repaints only when the answer changes. Repainting every few seconds rebuilt the board
+  // under the player's mouse and closed any open ladder.
+  let wasOnline = null;
+  setInterval(() => {
+    const now = g.hostOnline;
+    if (now !== wasOnline) { wasOnline = now; if (stage === "playing") draw(); }
+  }, 5000);
+  g.onChange = () => {
+    const phaseChanged = g.phase !== lastPhase, yearChanged = g.year !== lastYear;
+    lastPhase = g.phase; lastYear = g.year;
+
+    if (phaseChanged && g.phase === S.PHASE.REVEAL) showReveal = true;
+
+    // A year opening is the one moment worth a transition: the verbs, then the year itself,
+    // then the board. It is how the game marks time, and it is the same beat whether it is
+    // the first year arriving after the briefing or the ninth arriving after a resolve.
+    if (g.phase === S.PHASE.OPEN && (yearChanged || phaseChanged)) {
+      showReveal = false;
+      if (stage !== "spinner") { stage = "spinner"; return spin({ then: () => {} }); }
+    }
+
+    // Joining a game already under way — an analyst arriving late, or a team getting back in
+    // during a reveal or after the sale. The briefing is only the right screen while the
+    // game has not started; past that, go where the room already is.
+    if (stage === "briefing" && g.phase !== S.PHASE.JOIN && g.phase !== S.PHASE.BRIEFING) {
+      stage = "playing";
+    }
+    draw();
+  };
+  await g.watch();
+  return toBriefing();
+}
+
+function full(render) {
+  $("masthead").hidden = true;
+  $("board").hidden = true;
+  document.body.classList.add("night");
+  render($("full"));
+}
+
+function board() {
+  document.body.classList.remove("night");
+  $("full").innerHTML = "";
+  $("masthead").hidden = false;
+  $("board").hidden = false;
+}
+
+/**
+ * Night screen out, deal book in, without a blank frame between them: the board is drawn
+ * underneath first and the night screen is then lifted off over the top of it.
+ */
+function handoff() {
+  const f = $("full");
+  f.classList.add("veil");          // pin what is on screen over everything
+  stage = "playing";
+  surface = "board:" + g.year;      // the board must paint immediately, not fade
+  draw();
+  const mine = surface;
+  setTimeout(() => f.classList.add("lifting"), 20);
+  setTimeout(() => {
+    f.classList.remove("veil", "lifting");
+    // another screen may have claimed #full while the veil was lifting — the host advancing
+    // to the end sequence, say. Emptying it then would wipe whatever that screen drew.
+    if (surface === mine) f.innerHTML = "";
+  }, 800);
+}
+
+function toBriefing() { stage = "briefing"; draw(); }
+function toPlaying() { stage = "playing"; draw(); }
+
+/** The wait between years, then the next year's board. */
+/**
+ * Next screen in the end sequence. The standings get a beat of their own: the fund that won
+ * is the thing the room has been waiting for since 2015, and walking straight into a table
+ * throws it away. Every other screen simply follows the one before it.
+ */
+function advanceEnd() {
+  if (!LOCAL) return;            // the host walks the end sequence; players follow meta.screen
+  g.nextScreen();
+  if (g.screen !== "podium") return draw();
+  paint("winner", () => full(m => Welcome.renderWinnerCard(m, {
+    winner: g.podium()[0].name,
+    onDone: () => endHandoff(),
+  })));
+}
+
+/**
+ * The winner card off, the standings in. Same lift as handoff(): the card is pinned over
+ * everything as a solid night panel and the podium is drawn underneath it, so one flat layer
+ * fades. Cross-dissolving a clone of the stage instead showed the table's rows through the
+ * fading photograph, which read as venetian blinds rather than a fade.
+ */
+function endHandoff() {
+  // the card cannot be pinned in place: the podium renders into #full too, and would replace
+  // it. So the card moves out into its own holder, node and all — no clone, nothing to band.
+  const veil = document.createElement("div");
+  veil.className = "veil";
+  const f = $("full");
+  while (f.firstChild) veil.appendChild(f.firstChild);
+  document.body.appendChild(veil);
+
+  surface = "end:" + g.screen;     // the podium paints immediately, underneath the veil
+  draw();
+  setTimeout(() => veil.classList.add("lifting"), 20);
+  setTimeout(() => veil.remove(), 800);
+}
+
+function spin(opts) {
+  stage = "spinner";
+  paint("spinner:" + g.year, () => full(m => {
+    stopSpinner = Welcome.renderSpinner(m, {
+      liquidating: opts.liquidating,
+      seed: g.year,
+      ms: opts.ms,
+      onDone: () => {
+        opts.then();
+        if (opts.card === false) { stage = "playing"; draw(); return; }
+        paint("year:" + g.year, () => full(mm => Welcome.renderYearCard(mm, {
+          year: g.year,
+          onDone: () => handoff(),
+        })));
+      },
+    });
+  }));
+}
+
+draw();
+</script>
+</body>
+</html>
