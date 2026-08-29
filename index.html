@@ -9,9 +9,11 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Serif:ital,wght@0,400;1,400&family=IBM+Plex+Mono:wght@400;500;700&display=swap">
 <link rel="stylesheet" href="ui/theme.css">
 <!--
-  The player app. For now it is driven by dev/local.js, so the whole game runs in this one
-  tab with bot opponents and no backend. When net.js arrives, only the wiring at the bottom
-  of this file changes: the screens take a plain view object and know nothing else.
+  The player app, and the only page students ever open.
+
+  Without a query string it joins a game over Firebase and holds no scenario at all. With
+  ?local=1 it runs the whole game in this tab against dev/local.js, with bot opponents and
+  no backend — the harness every screen was built and reviewed against.
 -->
 </head>
 <body>
@@ -30,7 +32,6 @@
 import { parseCSV, buildScenario } from "./core/scenario.js";
 import * as R from "./core/rules.js";
 import * as S from "./core/state.js";
-import { Local, POLICIES } from "./dev/local.js";
 import * as Deals from "./ui/deals.js";
 import * as Sidebar from "./ui/sidebar.js";
 import * as Reveal from "./ui/reveal.js";
@@ -85,6 +86,10 @@ let joinMode = "join";          // join | resume | analyst
 let myCode = null;              // this team's resume code, shown once after joining
 
 if (LOCAL) {
+  // Imported here, not at the top: dev/ is not deployed, and a STATIC import of a file that
+  // is not on the server kills the whole module before a line of it runs — the deployed page
+  // was blank for exactly this reason. The real player never reaches this branch.
+  const { Local } = await import("./dev/local.js");
   const scenario = buildScenario(parseCSV(
     await (await fetch("../data/scenario_v6.csv", { cache: "no-store" })).text()));
   g = new Local(scenario, {
